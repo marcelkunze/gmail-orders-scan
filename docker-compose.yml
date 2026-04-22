@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  mail-server:
+    image: dovecot/dovecot:latest
+    container_name: test-mail-server
+    ports:
+      - "143:143"   # IMAP
+      - "993:993"   # IMAPS
+    volumes:
+      - ./mail-config:/etc/dovecot/conf.d
+      - ./mail-data:/var/mail
+      - ./GMail2025.mbox:/var/mail/testuser/INBOX:ro
+    environment:
+      - DOVECOT_USERNAME=testuser
+      - DOVECOT_PASSWORD=testpass
+    networks:
+      - mail-network
+
+networks:
+  mail-network:
+    driver: bridge

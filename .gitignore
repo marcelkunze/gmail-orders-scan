@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# OS
+.DS_Store
+
+# mbox archives (large, personal)
+*.mbox/
+*.mbox
+
+# Output / personal data
+*.csv
+*.xlsx
+
+# OAuth credentials and API keys
+gcp-oauth.keys.json
+.env
+*.keys.json
+
+# Gmail MCP token cache
+.gmail-mcp/
+
+# Miscellaneous junk directories
+mkdir/
+-p/
