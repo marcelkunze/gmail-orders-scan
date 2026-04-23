@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
 """
-Gmail Order/Invoice Scanner - mbox Edition
-Scans order/invoice emails from a local mbox archive and exports to CSV.
-Uses the same parsing logic as gmail_orders_scan.py but reads from offline mbox files.
+Mbox Order/Invoice Scanner
+Scans a local mbox file for orders and invoices from any vendor. Exports to CSV.
+Same extraction logic (including LLM) as gmail_orders_scan.py.
 
 Output columns: Order ID;Order Date;Items;Total (EUR);Vendor;Status
 
-Requirements: Python 3.8+ standard library only (no extra packages needed)
-Optional: pip install mcp (for --claude mode)
-
 Usage:
-    python mbox_orders_scan.py --mbox Gmail2025.mbox
-    python mbox_orders_scan.py --mbox Gmail2025.mbox --year 2025 --output orders-2025.csv
-    python mbox_orders_scan.py --mbox Gmail2025.mbox/mbox --claude --output orders-claude.csv
+    python mbox_orders_scan.py --mbox Amazon2025.mbox/mbox
+    python mbox_orders_scan.py --mbox mymail.mbox --year 2025 --output orders.csv
+    python mbox_orders_scan.py --mbox mymail.mbox --llm-model gemma3:4b --concurrency 4
+    python mbox_orders_scan.py --mbox mymail.mbox --grok-api-key <key> --grok-model grok-3-mini
 """
 
 import argparse
 import csv
+import email
+import io
+import json
 import mailbox
 import os
 import re
 import sys
 import unicodedata
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from email.header import decode_header as _decode_header
 from email.utils import parsedate_to_datetime
 
@@ -34,115 +35,148 @@ except ImportError:
 
 try:
     from pdfminer.high_level import extract_text as _pdf_extract_text
-    import io
     _PDFMINER = True
 except ImportError:
     _PDFMINER = False
 
 try:
-    import asyncio
-    import json
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-    _MCP = True
+    import ollama as _ollama_mod
+    _OLLAMA_AVAILABLE = True
 except ImportError:
-    _MCP = False
+    _OLLAMA_AVAILABLE = False
+
+# Module-level settings; overridden by CLI args in main()
+_LLM_ENABLED = True
+_LLM_MODEL = "gemma3:4b"
+_GROK_API_KEY = os.environ.get("XAI_API_KEY", "")
+_GROK_MODEL = "grok-3-mini"
 
 # ---------------------------------------------------------------------------
-# MCP Claude integration for enhanced parsing
+# Pre-filters: subject keywords and currency detection
+# ---------------------------------------------------------------------------
+_SUBJECT_FILTER_RE = re.compile(
+    r"rechnung|invoice|bestellung|bestellbest[a\xe4]tigung|zahlung|payment"
+    r"|receipt|quittung|ticket|eintrittskarte|abrechnung|ankauf"
+    r"|buchung|reservierung|reservation|booking|gep[a\xe4]ck"
+    r"|nachsendeservice|ladekosten|admission|registration"
+    r"|subscription|\babo\b|mitgliedschaft"
+    r"|\border\b|shipped|shipment|delivery|lieferung|versand"
+    r"|confirmation|best[a\xe4]tigung|your purchase|\bkauf\b"
+    r"|stromrechnung|gasrechnung|gasabrechnung|transaktion",
+    re.IGNORECASE,
+)
+
+_CURRENCY_RE = re.compile(
+    r"(?:EUR|USD|GBP|CHF|JPY|CAD|AUD)[\s\xa0]?[\d,.]|[€$£¥][\s\xa0]?\d|\d[\s\xa0]?(?:EUR|USD|GBP|CHF)",
+    re.IGNORECASE,
+)
+
+_ATTACHMENT_RE = re.compile(
+    r"\battach|\banhang\b|\banlage\b|\bim anhang\b|\bpdf\b|\brechnung.*\.pdf|invoice.*\.pdf"
+    r"|\[attachment|\(attachment|see attached|siehe anhang|als anhang",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# LLM extraction
 # ---------------------------------------------------------------------------
 
-CLAUDE_MCP_SERVER = "npx"
-CLAUDE_MCP_ARGS = ["-y", "@modelcontextprotocol/server-claude"]
+_LLM_SYSTEM = """\
+You extract order/invoice data from a German or English email.
+Return ONLY a valid JSON object with exactly these keys — no extra text, no markdown:
 
-# Claude prompt template for email parsing
-CLAUDE_PARSE_PROMPT = """Parse this email for order/invoice information and return JSON with these exact fields:
-{
-  "order_id": "extracted order/invoice ID or empty string",
-  "vendor": "company/vendor name", 
-  "items": "product/service description",
-  "total": "total amount with currency",
-  "status": "one of: Delivered, Shipped, Ordered, Cancelled, Returned, Refunded, Unknown"
-}
+- "order_id": invoice, order, booking, or reference number (digits/letters/hyphens); "" if absent
+- "items": concise description of what was bought/invoiced, max 120 chars.
+  Examples: "Tibber Stromrechnung März 2025" | "Amazon: Laptop-Ständer, USB-Hub" |
+  "Booking.com: Hotel Lottental 2 Nächte" | "Stadtwerke Jahresabrechnung Strom 2025" |
+  "Vodafone Rechnungsbetrag April 2025" | "Luisenpark Mannheim 2x Eintrittskarte"
+- "total": the total amount charged. SCAN THE ENTIRE EMAIL for these keywords:
+  Gesamtbetrag, Rechnungsbetrag, Betrag, Summe, Total, zu zahlen, zu zahlender Betrag,
+  Grand Total, Amount due, charged, Gesamtkosten, Kosten, inkl. MwSt., fällig, Endbetrag,
+  Gesamtsumme, Auftragssumme, Zahlbetrag, Ihr Beitrag, Jahresbeitrag, Monatsbeitrag.
+  Return the amount with currency, e.g. "12,99 EUR" or "€49,00" or "1.039,00 EUR".
+  If a negative/refund amount is the only one present, include it (e.g. "-15,00 EUR").
+  Return "" ONLY if absolutely no monetary amount appears anywhere in the email.
+- "vendor": short company/sender name, e.g. "Tibber", "Amazon", "Booking.com", "Vodafone"
+- "status": exactly one of: Ordered Shipped Delivered Cancelled Returned Invoice Unknown
 
-Email content:
-Subject: {subject}
-From: {from_addr}
-Date: {date}
+IMPORTANT: Be aggressive — invoices and order confirmations almost always contain a total.
+Search through the full text including headers, footers, and tables.
+"""
 
-{body}
 
-Return only valid JSON, no explanation."""
-
-async def _parse_with_claude_async(subject, from_addr, date_str, body, npx_path="npx"):
-    """Use Claude via MCP to parse email content. Returns dict or None on failure."""
-    if not _MCP:
+def _llm_extract(subject: str, body_text: str, from_addr: str, order_date: str) -> dict | None:
+    """Call the configured LLM (Grok or Ollama) to extract order fields from an email."""
+    if not _LLM_ENABLED:
         return None
-        
-    # Limit content length to avoid token limits
-    body_truncated = body[:4000] if body else ""
-    
-    prompt = CLAUDE_PARSE_PROMPT.format(
-        subject=subject[:200],
-        from_addr=from_addr[:100], 
-        date=date_str[:50],
-        body=body_truncated
+    user_msg = (
+        f"From: {from_addr}\nDate: {order_date}\nSubject: {subject}\n\nBody:\n"
+        + body_text[:4000]
     )
-    
-    try:
-        server_params = StdioServerParameters(
-            command=npx_path,
-            args=CLAUDE_MCP_ARGS,
-            env=None,
-        )
-        
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                
-                result = await session.call_tool(
-                    "generate_text",
-                    {"prompt": prompt, "max_tokens": 500}
-                )
-                
-                if result.content:
-                    response_text = result.content[0].text if result.content else ""
-                    # Try to parse JSON response
-                    try:
-                        return json.loads(response_text.strip())
-                    except json.JSONDecodeError:
-                        # Try to extract JSON from response if wrapped in markdown
-                        json_match = re.search(r'{.*}', response_text, re.DOTALL)
-                        if json_match:
-                            return json.loads(json_match.group())
-                
-    except Exception:
-        pass  # Fall back to regex parsing
-    
+    if _GROK_API_KEY:
+        return _grok_extract(user_msg)
+    if _OLLAMA_AVAILABLE:
+        return _ollama_extract(user_msg)
     return None
 
-def parse_with_claude(subject, from_addr, date_str, body, npx_path="npx"):
-    """Synchronous wrapper for Claude parsing."""
+
+def _grok_extract(user_msg: str) -> dict | None:
+    """Call the x.ai Grok API to extract order fields. Returns dict or None."""
+    import urllib.request
+    payload = json.dumps({
+        "model": _GROK_MODEL,
+        "messages": [
+            {"role": "system", "content": _LLM_SYSTEM},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.x.ai/v1/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_GROK_API_KEY}",
+        },
+        method="POST",
+    )
     try:
-        return asyncio.run(_parse_with_claude_async(subject, from_addr, date_str, body, npx_path))
-    except Exception:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+        content = data["choices"][0]["message"]["content"]
+        result = json.loads(content)
+        return result if isinstance(result, dict) else None
+    except Exception as exc:
+        print(f"  [Grok] extraction failed: {exc}", file=sys.stderr)
         return None
 
+
+def _ollama_extract(user_msg: str) -> dict | None:
+    """Call the local Ollama model to extract order fields. Returns dict or None."""
+    try:
+        resp = _ollama_mod.chat(
+            model=_LLM_MODEL,
+            messages=[
+                {"role": "system", "content": _LLM_SYSTEM},
+                {"role": "user", "content": user_msg},
+            ],
+            format="json",
+            options={"temperature": 0},
+        )
+        data = json.loads(resp.message.content)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        print(f"  [LLM] extraction failed: {exc}", file=sys.stderr)
+        return None
+
+
 # ---------------------------------------------------------------------------
-# Constants (copied from gmail_orders_scan.py)
+# Constants
 # ---------------------------------------------------------------------------
 
 CSV_FIELDNAMES = ["Order ID", "Order Date", "Items", "Total (EUR)", "Vendor", "Status"]
 
-# Keywords that indicate an order/invoice email (subject or body)
-ORDER_KEYWORDS_SUBJECT = [
-    "order", "bestellung", "bestellbestätigung", "rechnung", "invoice",
-    "receipt", "quittung", "kaufbeleg", "shipment", "versand", "shipped",
-    "lieferung", "delivery", "tracking", "zahlung", "payment confirmation",
-    "your purchase", "dein kauf", "confirmation",
-]
-
-# Vendor detection patterns: (display_name, domain_pattern)
 VENDOR_PATTERNS = [
     ("Amazon",          r"amazon\.|amazonses\.com"),
     ("eBay",            r"ebay\."),
@@ -177,18 +211,6 @@ VENDOR_PATTERNS = [
     ("Humble Bundle",   r"humblebundle\."),
     ("Fahrrad.de",      r"fahrrad\.de"),
     ("Bike24",          r"bike24\."),
-    ("Cyclestore",      r"cyclestore\."),
-    ("Mango",           r"mango\.com"),
-    ("C&A",             r"c-und-a\.com|c-a\.com"),
-    ("Peek & Cloppenburg", r"peek-cloppenburg\.|peekuncloppenburg\."),
-    ("Tchibo",          r"tchibo\."),
-    ("Bauhaus",         r"bauhaus\."),
-    ("OBI",             r"obi\."),
-    ("Hornbach",        r"hornbach\."),
-    ("Ikea",            r"ikea\."),
-    ("Depot",           r"depot-online\."),
-    ("Westwing",        r"westwing\."),
-    ("Home24",          r"home24\."),
     ("Flixbus",         r"flixbus\."),
     ("BahnCard",        r"bahn\.de"),
     ("Lufthansa",       r"lufthansa\."),
@@ -197,104 +219,98 @@ VENDOR_PATTERNS = [
     ("Booking",         r"booking\."),
     ("Expedia",         r"expedia\."),
     ("Lieferando",      r"lieferando\."),
-    ("Wolt",            r"wolt\."),
-    ("Deliveroo",       r"deliveroo\."),
     ("HelloFresh",      r"hellofresh\."),
-    ("Marley Spoon",    r"marleyspoon\."),
-    ("Doctolib",        r"doctolib\."),
-    ("Check24",         r"check24\."),
-    ("Verivox",         r"verivox\."),
-    ("Tibber",           r"tibber\."),
-    ("Vodafone",         r"vodafone\."),
-    ("Tesla",            r"tesla\.(com|de)"),
-    ("EnBW",             r"enbw\."),
-    ("MAINGAU",          r"maingau\."),
-    ("GLS",              r"gls-pakete\.|gls-group\."),
-    ("buyZOXS",          r"buyzoxs\."),
+    ("Tibber",          r"tibber\."),
+    ("Vodafone",        r"vodafone\."),
+    ("Tesla",           r"tesla\.(com|de)"),
+    ("EnBW",            r"enbw\."),
+    ("MAINGAU",         r"maingau\."),
+    ("GLS",             r"gls-pakete\.|gls-group\."),
+    ("buyZOXS",         r"buyzoxs\."),
     ("heizungsdiscount24", r"heizungsdiscount24\."),
-    ("Hanf.com",         r"hanf\.com"),
-    ("United Airlines",  r"united\.com|unitedairlines\."),
-    ("AutoCamp",         r"autocamp\."),
-    ("Qskinz",           r"qskinz\."),
-    ("Walmart",          r"walmart\."),
-    ("NHMLAC",           r"nhm\.org|nhmlac\."),
-    ("Kesenci",          r"kesenci\."),
-    ("Mini Power",       r"minimini.*power|mini.*power"),
-    ("MuseScore",        r"musescore\."),
-    ("California State Parks", r"usedirectamerica\.com|californiastateparks\."),
-    ("The Broken Yolk",  r"brokenyo.*\."),
-    ("EWE Go",           r"ewewego\.|ewe.*go"),
-    ("Stadtwerke Heidelberg", r"stadtwerke.*heidelberg|heidelberg.*stadtwerke"),
-    ("Airport Express Drive", r"airportexpress|airport.*express"),
-    ("Oberrhein Messe",  r"oberrhein.*messe"),
-    ("Luisenpark",       r"luisenpark"),
-    ("IEEE",             r"ieee\.org"),
-    ("Deutsche Post",    r"deutschepost\.|dhl\.de"),
-    ("Spielzeug Meiners", r"spielzeug.*meiners"),
-    ("Home Depot",       r"homedepot\."),
-    ("Fever",            r"fever\.co|feverup\."),
-    ("MLM",              r"squarespace\.com.*mlm|mlm.*squarespace"),
+    ("Hanf.com",        r"hanf\.com"),
+    ("United Airlines", r"united\.com|unitedairlines\."),
+    ("AutoCamp",        r"autocamp\."),
+    ("Qskinz",          r"qskinz\."),
+    ("Walmart",         r"walmart\."),
+    ("NHMLAC",          r"nhm\.org|nhmlac\."),
+    ("Stadtwerke Heidelberg", r"swhd\.de|stadtwerke.heidelberg"),
+    ("EWE Go",          r"ewe-go\.|ewego\."),
+    ("Deutsche Post",   r"deutschepost\.|post\.de"),
+    ("Kesenci",         r"kesenci\."),
+    ("MLM",             r"mlm-mannheim\.|mlm\.de"),
+    ("Luisenpark Mannheim", r"luisenpark\."),
+    ("Technik Museum",  r"technikmuseum\."),
+    ("Airport Express Drive", r"airportexpressdrive\."),
+    ("MuseScore",       r"musescore\."),
+    ("Shelly",          r"shelly\.cloud|shelly\.com"),
+    ("ELV",             r"elv\.(de|com)"),
+    ("IEEE",            r"ieee\.org"),
+    ("Fever",           r"feverup\."),
+    ("California State Parks", r"parks\.ca\.gov"),
+    ("Marstek",         r"marstek\."),
+    ("Mini Power",      r"miniminipower\.|minipower\."),
+    ("Kurpfalz Pellets", r"kurpfalz.pellets\."),
 ]
 
 VENDOR_COMPILED = [(name, re.compile(pat, re.IGNORECASE)) for name, pat in VENDOR_PATTERNS]
 
-# Subject-based vendor hints (substring match, case-insensitive)
 VENDOR_SUBJECT_HINTS = [
-    ("Tibber",           re.compile(r"tibber", re.IGNORECASE)),
-    ("Vodafone",         re.compile(r"vodafone", re.IGNORECASE)),
-    ("Tesla",            re.compile(r"tesla", re.IGNORECASE)),
-    ("EnBW",             re.compile(r"enbw", re.IGNORECASE)),
-    ("MAINGAU",          re.compile(r"maingau", re.IGNORECASE)),
-    ("GLS",              re.compile(r"\bgls\b", re.IGNORECASE)),
-    ("DHL",              re.compile(r"\bdhl\b", re.IGNORECASE)),
-    ("buyZOXS",          re.compile(r"buyzoxs", re.IGNORECASE)),
+    ("Tibber",          re.compile(r"tibber", re.IGNORECASE)),
+    ("Vodafone",        re.compile(r"vodafone", re.IGNORECASE)),
+    ("Tesla",           re.compile(r"tesla", re.IGNORECASE)),
+    ("EnBW",            re.compile(r"enbw", re.IGNORECASE)),
+    ("MAINGAU",         re.compile(r"maingau", re.IGNORECASE)),
+    ("GLS",             re.compile(r"\bgls\b", re.IGNORECASE)),
+    ("DHL",             re.compile(r"\bdhl\b", re.IGNORECASE)),
+    ("buyZOXS",         re.compile(r"buyzoxs", re.IGNORECASE)),
     ("heizungsdiscount24", re.compile(r"heizungsdiscount", re.IGNORECASE)),
-    ("Hanf.com",         re.compile(r"hanf\.com", re.IGNORECASE)),
-    ("United Airlines",  re.compile(r"united", re.IGNORECASE)),
-    ("Booking.com",      re.compile(r"booking\.com", re.IGNORECASE)),
-    ("AutoCamp",         re.compile(r"autocamp", re.IGNORECASE)),
-    ("Qskinz",           re.compile(r"qskinz", re.IGNORECASE)),
-    ("Apple",            re.compile(r"\bapple\b", re.IGNORECASE)),
-    ("Otto",             re.compile(r"\botto\b", re.IGNORECASE)),
-    ("Amazon",           re.compile(r"amazon", re.IGNORECASE)),
-    ("PayPal",           re.compile(r"paypal", re.IGNORECASE)),
-    ("Lufthansa",        re.compile(r"lufthansa", re.IGNORECASE)),
-    ("Ryanair",          re.compile(r"ryanair", re.IGNORECASE)),
-    ("Eurowings",        re.compile(r"eurowings", re.IGNORECASE)),
-    ("Flixbus",          re.compile(r"flixbus", re.IGNORECASE)),
-    ("Thalia",           re.compile(r"thalia", re.IGNORECASE)),
-    ("Walmart",          re.compile(r"walmart", re.IGNORECASE)),
-    ("NHMLAC",           re.compile(r"nhmlac|natural history museum", re.IGNORECASE)),
-    ("Kesenci",          re.compile(r"kesenci", re.IGNORECASE)),
-    ("Mini Power",       re.compile(r"mini.*power", re.IGNORECASE)),
-    ("MuseScore",        re.compile(r"musescore", re.IGNORECASE)),
-    ("California State Parks", re.compile(r"california.*state.*parks|hearst.*castle", re.IGNORECASE)),
-    ("The Broken Yolk",  re.compile(r"broken.*yolk", re.IGNORECASE)),
-    ("EWE Go",           re.compile(r"ewe.*go", re.IGNORECASE)),
-    ("Stadtwerke Heidelberg", re.compile(r"stadtwerke.*heidelberg|heidelberg.*emobil", re.IGNORECASE)),
-    ("Airport Express Drive", re.compile(r"airport.*express", re.IGNORECASE)),
-    ("MLM",              re.compile(r"\bmlm\b", re.IGNORECASE)),
+    ("Hanf.com",        re.compile(r"hanf\.com", re.IGNORECASE)),
+    ("United Airlines", re.compile(r"united", re.IGNORECASE)),
+    ("Booking.com",     re.compile(r"booking\.com", re.IGNORECASE)),
+    ("AutoCamp",        re.compile(r"autocamp", re.IGNORECASE)),
+    ("Qskinz",          re.compile(r"qskinz", re.IGNORECASE)),
+    ("Apple",           re.compile(r"\bapple\b", re.IGNORECASE)),
+    ("Otto",            re.compile(r"\botto\b", re.IGNORECASE)),
+    ("Amazon",          re.compile(r"amazon", re.IGNORECASE)),
+    ("PayPal",          re.compile(r"paypal", re.IGNORECASE)),
+    ("Lufthansa",       re.compile(r"lufthansa", re.IGNORECASE)),
+    ("Ryanair",         re.compile(r"ryanair", re.IGNORECASE)),
+    ("Eurowings",       re.compile(r"eurowings", re.IGNORECASE)),
+    ("Flixbus",         re.compile(r"flixbus", re.IGNORECASE)),
+    ("Thalia",          re.compile(r"thalia", re.IGNORECASE)),
+    ("Walmart",         re.compile(r"walmart", re.IGNORECASE)),
+    ("NHMLAC",          re.compile(r"nhmlac|natural history museum", re.IGNORECASE)),
+    ("Stadtwerke Heidelberg", re.compile(r"stadtwerke.heidelberg|swhd\.de|heidelberg.*emobil|emobil.*heidelberg", re.IGNORECASE)),
+    ("EWE Go",          re.compile(r"ewe.go|ewego", re.IGNORECASE)),
+    ("Deutsche Post",   re.compile(r"deutsche.post|nachsendeservice", re.IGNORECASE)),
+    ("Kesenci",         re.compile(r"kesenci", re.IGNORECASE)),
+    ("MLM",             re.compile(r"\bmlm\b", re.IGNORECASE)),
+    ("Luisenpark Mannheim", re.compile(r"luisenpark", re.IGNORECASE)),
+    ("Technik Museum",  re.compile(r"technik.?museum|sinsheim", re.IGNORECASE)),
+    ("Airport Express Drive", re.compile(r"airport.express", re.IGNORECASE)),
+    ("MuseScore",       re.compile(r"musescore", re.IGNORECASE)),
+    ("Shelly",          re.compile(r"\bshelly\b", re.IGNORECASE)),
+    ("ELV",             re.compile(r"\belv\b", re.IGNORECASE)),
+    ("IEEE",            re.compile(r"\bieee\b", re.IGNORECASE)),
+    ("Fever",           re.compile(r"\bfever\b", re.IGNORECASE)),
+    ("Marstek",         re.compile(r"marstek", re.IGNORECASE)),
+    ("Mini Power",      re.compile(r"minipower|mini.power", re.IGNORECASE)),
+    ("Kurpfalz Pellets", re.compile(r"kurpfalz.pellets", re.IGNORECASE)),
 ]
 
-# Order ID patterns across vendors
 ORDER_ID_PATTERNS = [
-    # Amazon: 3-digit-7-digit-7-digit
     re.compile(r"\b(\d{3}-\d{7}-\d{7})\b"),
-    # Alphanumeric with required digits: "Order #ABC-1234", "Bestellung #12345"
     re.compile(r"(?:order\s*(?:id|no\.?|number|#|:)\s*)([A-Z]{0,6}[0-9][A-Z0-9\-]{2,28})", re.IGNORECASE),
     re.compile(r"(?:bestellnummer|bestell-?nr\.?)[:\s#]*([A-Z]{0,6}[0-9][A-Z0-9\-]{2,28})", re.IGNORECASE),
     re.compile(r"(?:invoice\s*(?:no\.?|number|#|:)\s*)([A-Z]{0,6}[0-9][A-Z0-9\-]{2,28})", re.IGNORECASE),
     re.compile(r"(?:rechnungsnummer|rechnungs-?nr\.?)[:\s#]*([A-Z]{0,6}[0-9][A-Z0-9\-]{2,28})", re.IGNORECASE),
     re.compile(r"(?:auftrags-?nr\.?|auftragsnummer)[:\s#]*([A-Z]{0,6}[0-9][A-Z0-9\-]{2,28})", re.IGNORECASE),
-    # Subject-embedded: "Ihre Bestellung #12345", "#ABC123"
     re.compile(r"\bNr\.?\s+([A-Z]{0,4}[0-9][A-Z0-9\-]{2,28})\b", re.IGNORECASE),
     re.compile(r"#([A-Z]{0,4}[0-9][A-Z0-9]{2,28})\b"),
-    # Pure-uppercase codes: Tesla "Bestellung #HGVWFFVDXF" (6-20 uppercase letters)
     re.compile(r"(?:bestellung|order)\s*#([A-Z]{6,20})\b"),
     re.compile(r"#([A-Z]{6,20})\b"),
-    # eBay/ticket long numeric
     re.compile(r"(?:article\s*number|artikelnummer)[:\s]*([0-9]{10,13})", re.IGNORECASE),
-    # Standalone 6-12 digit numbers in order context
     re.compile(r"(?:your\s+order|confirmation)\D{0,20}\b([0-9]{6,12})\b", re.IGNORECASE),
 ]
 
@@ -304,67 +320,55 @@ _ORDER_ID_JUNK = re.compile(
     re.IGNORECASE,
 )
 
-# Total amount patterns
+_ANY_CCY = r"(?:EUR|€|USD|US\$|\$|GBP|£|CHF)"
+# All patterns: group(1) = numeric amount string; currency detected from m.group(0)
 TOTAL_PATTERNS = [
-    re.compile(r"(?:gesamt(?:betrag)?|total|summe|betrag|amount|grand\s*total)[:\s]*(?:EUR|€)?\s*([\d.,]+)\s*(?:EUR|€)?", re.IGNORECASE),
-    re.compile(r"(?:EUR|€)\s*([\d.,]+)\s*(?:gesamt|total)", re.IGNORECASE),
-    re.compile(r"([\d.,]+)\s*(?:EUR|€)\s*$", re.MULTILINE),
-    re.compile(r"(?:EUR|€)\s*([\d]{1,5}[.,]\d{2})\b"),
+    # keyword … [ccy] amount [ccy]
+    re.compile(r"(?:gesamt(?:betrag)?|total|summe|betrag|amount|grand\s*total)[:\s]*" + _ANY_CCY + r"?[\s\xa0]*([\d.,]+)[\s\xa0]*" + _ANY_CCY + r"?", re.IGNORECASE),
+    # ccy amount … keyword
+    re.compile(r"(?:" + _ANY_CCY + r")[\s\xa0]*([\d.,]+)[\s\xa0]*(?:gesamt|total)", re.IGNORECASE),
+    # amount EUR/€ end-of-line
+    re.compile(r"([\d.,]+)[\s\xa0]*(?:EUR|€)\s*$", re.MULTILINE),
+    # amount USD/$ end-of-line
+    re.compile(r"([\d.,]+)[\s\xa0]*(?:USD|US\$|\$)\s*$", re.MULTILINE),
+    # EUR/€ amount (e.g. € 49,00 or EUR 1.234,56)
+    re.compile(r"(?:EUR|€)[\s\xa0]*([\d][\d,.]*[.,]\d{2})\b"),
+    # USD/$ amount  (e.g. $3,788.88 or USD 329.95)
+    re.compile(r"(?:USD|US\$|\$)[\s\xa0]*([\d][\d,.]*[.,]\d{2})\b"),
+    # GBP/£ amount
+    re.compile(r"(?:GBP|£)[\s\xa0]*([\d][\d,.]*[.,]\d{2})\b"),
 ]
 
-# Item/product line patterns — ordered from most-specific to most-general
 ITEM_PATTERNS = [
-    # Explicit label before item name
     re.compile(r"(?:artikel|item|product|produkt|description|bezeichnung|name|title)[:\s]+([^\n;|]{10,120})", re.IGNORECASE),
-    # German invoice line: quantity × description (e.g. "1 x Shelly Pro 4PM")
     re.compile(r"^\s*\d+\s*[x×]\s+([A-ZÄÖÜ][^\n;|]{5,100})", re.MULTILINE),
-    # Ordered / You ordered / Ihre Bestellung enthält
     re.compile(r"(?:you ordered|you purchased|ordered item|bestellung enthält|gekauft)[:\s]+([^\n;|]{5,100})", re.IGNORECASE),
-    # Year-range compatibility prefix: "2020-2024 | Model Y 19-Zoll Gemini-Felgen..."
     re.compile(r"^\s*\d{4}[-\u2013]\d{4}\s*\|?\s*([A-ZÄÖÜ][^\n;]{8,120})\s*$", re.MULTILINE),
-    # Year-range followed directly by product (no pipe, after BeautifulSoup table parsing)
     re.compile(r"^\s*\d{4}[-\u2013]\d{4}\s+([A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9 \-,./()]{8,100})", re.MULTILINE),
-    # Product name after pipe separator (table cells): "| Model Y 19-Zoll..."
     re.compile(r"\|\s+([A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9 \-,./()]{10,100})\s*(?:$|\n)", re.MULTILINE),
-    # HTML table row remnants: newline-separated cells that look like product names
-    # (capitalised word run without special chars, optionally with price after)
     re.compile(r"^([A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9 \-,./]{8,80})\s+(?:€|EUR|\d+[,.]\d{2})", re.MULTILINE),
 ]
 
-# Status keywords
 STATUS_MAP = [
-    ("Cancelled",       re.compile(r"storniert|cancelled|canceled|abgebrochen", re.IGNORECASE)),
-    ("Returned",        re.compile(r"zurückgegeben|returned|retoure", re.IGNORECASE)),
-    ("Refunded",        re.compile(r"erstattet|refunded|gutschrift", re.IGNORECASE)),
-    ("Delivered",       re.compile(r"geliefert|zugestellt|delivered|angekommen", re.IGNORECASE)),
-    ("Out for delivery",re.compile(r"wird\s+geliefert|out for delivery|unterwegs", re.IGNORECASE)),
-    ("Shipped",         re.compile(r"versandt|shipped|versendet|on its way", re.IGNORECASE)),
-    ("Ordered",         re.compile(r"bestellt|ordered|order confirmed|bestellbestätigung|order\s+confirmation", re.IGNORECASE)),
+    ("Cancelled",        re.compile(r"storniert|cancelled|canceled|abgebrochen", re.IGNORECASE)),
+    ("Returned",         re.compile(r"zurückgegeben|returned|retoure", re.IGNORECASE)),
+    ("Refunded",         re.compile(r"erstattet|refunded|gutschrift", re.IGNORECASE)),
+    ("Delivered",        re.compile(r"geliefert|zugestellt|delivered|angekommen", re.IGNORECASE)),
+    ("Out for delivery", re.compile(r"wird\s+geliefert|out for delivery|unterwegs", re.IGNORECASE)),
+    ("Shipped",          re.compile(r"versandt|shipped|versendet|on its way", re.IGNORECASE)),
+    ("Ordered",          re.compile(r"bestellt|ordered|order confirmed|bestellbestätigung|order\s+confirmation", re.IGNORECASE)),
 ]
 
-# Higher value = preferred when deduplicating by order ID
-STATUS_PRIORITY = {
-    "Cancelled": 10, "Returned": 10, "Refunded": 10,
-    "Delivered": 7, "Out for delivery": 5,
-    "Shipped": 3, "Ordered": 1, "Unknown": 0,
-}
-
-# Noise lines to skip in item extraction
-_ITEM_NOISE = re.compile(
-    r"^(?:menge|anzahl|qty|quantity|pos\\.?|position|summe|preis|price|total|gesamt"
-    r"|betrag|versand|shipping|subtotal|zwischensumme|ust|mwst|tax|inkl\\.|excl\\."
-    r"|lieferdatum|delivery date|bestelldatum|order date|datum|date"
-    r"|sehr geehrte|dear|hallo|hello|vielen dank|thank you|regards|mit freundlichen"
-    r"|copyright|impressum|datenschutz|privacy|agb|terms)",
-    re.IGNORECASE,
+_COMPANY_REG_BLOCKLIST = re.compile(
+    r"\b(?:hrb|hra|hrn|amtsgericht|steuernummer|ust-?id|vat)\b.*?(\d{4,10})",
+    re.IGNORECASE | re.DOTALL,
 )
 
 # ---------------------------------------------------------------------------
-# Text helpers (copied from gmail_orders_scan.py)
+# Text helpers
 # ---------------------------------------------------------------------------
 
 def decode_header(header_val):
-    """Decode an email header value to a plain string."""
     if not header_val:
         return ""
     parts = []
@@ -380,24 +384,17 @@ def decode_header(header_val):
 
 
 def _html_to_text(html_bytes_or_str):
-    """Convert HTML to readable plain text, preserving table cell boundaries."""
     if _BS4:
-        if isinstance(html_bytes_or_str, bytes):
-            soup = BeautifulSoup(html_bytes_or_str, "lxml")
-        else:
-            soup = BeautifulSoup(html_bytes_or_str, "lxml")
-        # Insert newlines at block-level tags so table rows stay separated
+        soup = BeautifulSoup(html_bytes_or_str, "lxml")
         for tag in soup.find_all(["br", "tr", "p", "div", "li", "td", "th"]):
             tag.insert_before("\n")
         return soup.get_text(separator=" ", strip=True)
-    # Fallback: strip tags
     if isinstance(html_bytes_or_str, bytes):
         html_bytes_or_str = html_bytes_or_str.decode("utf-8", errors="replace")
     return re.sub(r"<[^>]+>", " ", html_bytes_or_str)
 
 
 def get_pdf_texts(msg):
-    """Extract text from all PDF attachments in the message. Returns list of strings."""
     if not _PDFMINER:
         return []
     texts = []
@@ -420,7 +417,6 @@ def get_pdf_texts(msg):
 
 
 def get_text_body(msg):
-    """Extract plain-text body from an email. Prefers text/plain, falls back to HTML."""
     plain_parts = []
     html_parts = []
     if msg.is_multipart():
@@ -459,43 +455,32 @@ def get_text_body(msg):
 
 
 def clean(text):
-    return re.sub(r"\\s+", " ", text or "").strip()
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
 def to_ascii(text):
-    """Convert Unicode text to ASCII, replacing accented chars with closest ASCII equivalents."""
     if not text:
         return text
-    # Normalize to decomposed form, then encode to ASCII with ignore
-    normalized = unicodedata.normalize('NFKD', text)
-    # Replace common German chars before ASCII encoding
-    replacements = {
-        '\u00e4': 'ae', '\u00f6': 'oe', '\u00fc': 'ue', '\u00c4': 'Ae', '\u00d6': 'Oe', '\u00dc': 'Ue', '\u00df': 'ss'
-    }
-    for char, replacement in replacements.items():
+    normalized = unicodedata.normalize("NFKD", text)
+    for char, replacement in [("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("Ä", "Ae"), ("Ö", "Oe"), ("Ü", "Ue"), ("ß", "ss")]:
         normalized = normalized.replace(char, replacement)
-    # Convert to ASCII, ignoring chars that can't be converted
     try:
-        return normalized.encode('ascii', 'ignore').decode('ascii')
+        return normalized.encode("ascii", "ignore").decode("ascii")
     except Exception:
         return text
 
 
 def detect_vendor(from_addr, subject="", body_snippet=""):
-    """Return vendor name based on sender domain, then subject, then body."""
     for name, pat in VENDOR_COMPILED:
         if pat.search(from_addr):
             return name
-    # Fall back to subject / body hints
     haystack = subject + " " + body_snippet[:300]
     for name, pat in VENDOR_SUBJECT_HINTS:
         if pat.search(haystack):
             return name
-    # Last resort: extract display domain from From header
     m = re.search(r"@([\w.-]+)", from_addr)
     if m:
         domain = m.group(1).lower()
-        # Strip common mail-service prefixes
         domain = re.sub(r"^(?:mail|email|info|noreply|no-reply|shop|store|orders?|service|notification)\.", "", domain)
         parts = domain.split(".")
         if len(parts) >= 2:
@@ -511,15 +496,12 @@ def detect_status(text):
 
 
 def _valid_order_id(candidate):
-    """Return True if candidate looks like a real order ID (has digits, not a German word)."""
     if not candidate or len(candidate) < 3:
         return False
     if _ORDER_ID_JUNK.match(candidate):
         return False
-    # Accept long pure-uppercase alphanumeric codes like Tesla's HGVWFFVDXF (6+ chars)
-    if re.match(r'^[A-Z]{6,}$', candidate):
+    if re.match(r"^[A-Z]{6,}$", candidate):
         return True
-    # Must contain at least 2 digits for mixed codes
     if sum(1 for c in candidate if c.isdigit()) < 2:
         return False
     return True
@@ -535,15 +517,27 @@ def extract_order_id(text):
     return ""
 
 
+def _detect_currency(m):
+    """Detect currency from the full match text."""
+    text = m.group(0)
+    if re.search(r'USD|US\$|\$', text):
+        return 'USD'
+    if re.search(r'GBP|£', text):
+        return 'GBP'
+    if re.search(r'CHF', text):
+        return 'CHF'
+    return 'EUR'
+
+
 def extract_total(text):
-    """Return best-guess total as a normalized string like '29,99 EUR'."""
     candidates = []
     for pat in TOTAL_PATTERNS:
         for m in pat.finditer(text):
-            raw = m.group(1).replace(" ", "")
-            # Accept only plausible price values
+            raw = m.group(1)
+            if not raw:
+                continue
+            raw = raw.replace(" ", "")
             try:
-                # Normalize: if dot is thousands separator and comma is decimal
                 if re.match(r"^\d{1,3}\.\d{3},\d{2}$", raw):
                     normalized = raw.replace(".", "").replace(",", ".")
                 elif re.match(r"^\d{1,3},\d{3}\.\d{2}$", raw):
@@ -554,38 +548,38 @@ def extract_total(text):
                     normalized = raw
                 val = float(normalized)
                 if 0.01 <= val <= 99999:
-                    candidates.append((val, raw))
+                    ccy = _detect_currency(m)
+                    candidates.append((val, ccy))
             except ValueError:
                 pass
     if not candidates:
         return ""
-    # Return the highest plausible value (likely to be the grand total)
     candidates.sort(key=lambda x: x[0], reverse=True)
-    raw = candidates[0][1]
-    # Format as German notation
-    try:
-        val = candidates[0][0]
-        return f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " EUR"
-    except Exception:
-        return raw
+    val, ccy = candidates[0]
+    formatted = f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{formatted} {ccy}"
+
+
+_ITEM_NOISE = re.compile(
+    r"^(?:menge|anzahl|qty|quantity|pos\.?|position|summe|preis|price|total|gesamt"
+    r"|betrag|versand|shipping|subtotal|zwischensumme|ust|mwst|tax|inkl\.|excl\."
+    r"|lieferdatum|delivery date|bestelldatum|order date|datum|date"
+    r"|sehr geehrte|dear|hallo|hello|vielen dank|thank you|regards|mit freundlichen"
+    r"|copyright|impressum|datenschutz|privacy|agb|terms)",
+    re.IGNORECASE,
+)
 
 
 def extract_items(subject, body, pdf_texts=None):
-    """Extract product/item descriptions from body text and PDF attachments."""
-    # Search body + PDF text, body first
     sources = [body]
     if pdf_texts:
         sources.extend(pdf_texts)
-
     items = []
     seen = set()
-
     for src in sources:
-        # Limit to first 6000 chars of each source for speed
         for pat in ITEM_PATTERNS:
             for m in pat.finditer(src[:6000]):
                 item = clean(m.group(1))
-                # Skip noise and duplicates
                 if len(item) < 6:
                     continue
                 if _ITEM_NOISE.match(item):
@@ -601,90 +595,376 @@ def extract_items(subject, body, pdf_texts=None):
                 break
         if len(items) >= 5:
             break
-
     if not items:
-        # Fall back: clean up subject line
         subj_clean = re.sub(
             r"(?:re:|fwd:|aw:|wg:|ihre?|your|bestellung|order|invoice|rechnung"
-            r"|confirmation|bestätigung|shipment|versand|zahlung|payment)[:\\s#0-9-]*",
-            "", subject, flags=re.IGNORECASE
+            r"|confirmation|bestätigung|shipment|versand|zahlung|payment)[:\s#0-9-]*",
+            "", subject, flags=re.IGNORECASE,
         ).strip()
         subj_clean = re.sub(r"[\(\[].*?[\)\]]", "", subj_clean).strip()
         if len(subj_clean) >= 4:
             items = [subj_clean[:120]]
-
     return " | ".join(items) if items else ""
 
 
-def is_order_email(subject, from_addr, body_snippet):
-    """Return True if the email looks like an order/invoice."""
-    # Use same logic as Gmail MCP - check for specific keyword groups
-    haystack = (subject + " " + from_addr + " " + body_snippet[:500]).lower()
-    
-    # Primary order keywords (same as gmail_orders_scan.py)
-    if any(kw in haystack for kw in ORDER_KEYWORDS_SUBJECT):
-        return True
-    
-    # Additional keyword groups like Gmail MCP
-    keyword_groups = [
-        ["order", "bestellung", "bestellbestätigung"],
-        ["invoice", "rechnung", "rechnungsnummer"],
-        ["receipt", "quittung", "kaufbeleg"],
-        ["shipment", "versand", "shipped"],
-        ["confirmation", "bestätigung"],
-        ["zahlung", "payment"],
-        ["delivery", "lieferung"],
-        ["tracking"],
-    ]
-    
-    for group in keyword_groups:
-        if any(kw in haystack for kw in group):
-            return True
-    
-    # Check for currency amounts (likely orders)
-    if re.search(r"\b\d+[.,]\d{2}\s*(?:eur|€|usd|\$)", haystack):
-        return True
-    
-    # Check sender domain for known vendors
-    for name, pat in VENDOR_COMPILED[:30]:  # Check major vendors
-        if pat.search(from_addr):
-            return True
-    
-    return False
+# ---------------------------------------------------------------------------
+# Vendor-specific item synthesis
+# ---------------------------------------------------------------------------
+
+_DE_MONTHS = [
+    "Januar", "Februar", "März", "April", "Mai", "Juni",
+    "Juli", "August", "September", "Oktober", "November", "Dezember",
+]
+
+
+def _month_name_de(date_str):
+    try:
+        return _DE_MONTHS[int(date_str[5:7]) - 1]
+    except Exception:
+        return ""
+
+
+def _year_of(date_str):
+    try:
+        return int(date_str[:4])
+    except Exception:
+        return 0
+
+
+_VENDOR_SYNTHESIZERS = {}
+
+
+def _reg(vendor_name):
+    def decorator(fn):
+        _VENDOR_SYNTHESIZERS[vendor_name] = fn
+        return fn
+    return decorator
+
+
+@_reg("Tibber")
+def _synth_tibber(vendor, subject, order_id, order_date, body):
+    month, year = _month_name_de(order_date), _year_of(order_date)
+    return f"Tibber Stromrechnung {month} {year}" if month and year else None
+
+
+@_reg("Stadtwerke Heidelberg")
+def _synth_swhd(vendor, subject, order_id, order_date, body):
+    month, year = _month_name_de(order_date), _year_of(order_date)
+    label = "EMOBIL-Rechnung" if re.search(r"emobil|elektromobilit", subject + body, re.IGNORECASE) else "EMOBIL Abrechnung"
+    return f"Stadtwerke Heidelberg {label} {month} {year}" if month and year else f"Stadtwerke Heidelberg {label}"
+
+
+@_reg("EWE Go")
+def _synth_ewego(vendor, subject, order_id, order_date, body):
+    month, year = _month_name_de(order_date), _year_of(order_date)
+    return f"EWE Go Stromrechnung {month} {year} (Betrag nur in PDF)" if month and year else "EWE Go Stromrechnung (Betrag nur in PDF)"
+
+
+@_reg("MAINGAU")
+def _synth_maingau(vendor, subject, order_id, order_date, body):
+    if re.search(r"gas", subject, re.IGNORECASE):
+        return "MAINGAU Gasrechnung"
+    if re.search(r"strom", subject, re.IGNORECASE):
+        return "MAINGAU Stromrechnung"
+    return "MAINGAU Rechnung"
+
+
+@_reg("Vodafone")
+def _synth_vodafone(vendor, subject, order_id, order_date, body):
+    if re.search(r"rechnung|invoice|bill", subject, re.IGNORECASE):
+        return "Vodafone Rechnungsbetrag"
+    if re.search(r"bestellung|order|bestätigung", subject, re.IGNORECASE):
+        cnum = re.search(r"\b(\d{8,12})\b", subject + "\n" + body[:500])
+        return f"Vodafone Bestellbestätigung Kundennummer {cnum.group(1)}" if cnum else "Vodafone Bestellbestätigung"
+    return None
+
+
+@_reg("EnBW")
+def _synth_enbw(vendor, subject, order_id, order_date, body):
+    return "EnBW mobility+ Ladekosten" if re.search(r"mobility", subject, re.IGNORECASE) else "EnBW Rechnung"
+
+
+@_reg("Deutsche Post")
+def _synth_deutschepost(vendor, subject, order_id, order_date, body):
+    if re.search(r"nachsende", subject + body[:200], re.IGNORECASE):
+        return "Deutsche Post Nachsendeservice/Briefmarken"
+    return None
+
+
+@_reg("Amazon")
+def _synth_amazon(vendor, subject, order_id, order_date, body):
+    return None
+
+
+@_reg("Tesla")
+def _synth_tesla(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(?:Bestellung|order)[:\s#]+([A-Z0-9]+)[^\n]*\n(.*?)(?:\n|$)", subject + "\n" + body[:800], re.IGNORECASE)
+    if m and len(m.group(2).strip()) > 10:
+        return f"Tesla Bestellung: {m.group(2).strip()[:120]}"
+    return None
+
+
+@_reg("Booking.com")
+def _synth_booking(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(?:confirmation|bestätigung|confirmed)[^\n–-]*[–\-]\s*([^\n(]{5,80})", subject, re.IGNORECASE)
+    return m.group(1).strip().rstrip(".") if m else None
+
+
+@_reg("Lufthansa")
+def _synth_lufthansa(vendor, subject, order_id, order_date, body):
+    if re.search(r"gepäck|baggage|additional", subject + body[:300], re.IGNORECASE):
+        m = re.search(r"([A-Z]{3})[- ]([A-Z]{3})", subject + "\n" + body[:500])
+        return f"Lufthansa Gepäckgebühr {m.group(1)}-{m.group(2)}" if m else "Lufthansa Gepäckgebühr"
+    return None
+
+
+@_reg("United Airlines")
+def _synth_united(vendor, subject, order_id, order_date, body):
+    return "United Airlines Gepäck/Extras" if re.search(r"gepäck|baggage|bag", subject + body[:300], re.IGNORECASE) else None
+
+
+@_reg("buyZOXS")
+def _synth_buyzoxs(vendor, subject, order_id, order_date, body):
+    return f"buyZOXS Ankauf #{order_id}" if order_id else "buyZOXS Ankauf"
+
+
+@_reg("MLM")
+def _synth_mlm(vendor, subject, order_id, order_date, body):
+    if order_id:
+        return f"MLM Ticket-Bestellung #{order_id}"
+    m = re.search(r"#?(\d{4,6})", subject)
+    return f"MLM Ticket-Bestellung #{m.group(1)}" if m else "MLM Ticket-Bestellung"
+
+
+@_reg("Kesenci")
+def _synth_kesenci(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(?:Rechnung-Nr\.|Bestellung)[:\s#]*\S+\s+[-–]\s+(.+)", subject)
+    if m:
+        return m.group(1).strip()[:120]
+    m = re.search(r"(?:Produktname|Bezeichnung|Artikel)[:\s]+([^\n]{10,100})", body[:2000], re.IGNORECASE)
+    return m.group(1).strip()[:120] if m else None
+
+
+@_reg("Apple")
+def _synth_apple(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(?:receipt from Apple\.?\s*\n)(.*?)(?:\n\n|\Z)", subject + "\n" + body[:1000], re.IGNORECASE | re.DOTALL)
+    if m:
+        line = clean(m.group(1))[:120]
+        if len(line) > 5:
+            return f"Apple Bestellung: {line}"
+    return "Apple Bestellung"
+
+
+@_reg("Luisenpark Mannheim")
+def _synth_luisenpark(vendor, subject, order_id, order_date, body):
+    return "Luisenpark Mannheim Eintrittskarte"
+
+
+@_reg("Technik Museum")
+def _synth_technikmuseum(vendor, subject, order_id, order_date, body):
+    return "Technik Museum Sinsheim Ticket"
+
+
+@_reg("Airport Express Drive")
+def _synth_aed(vendor, subject, order_id, order_date, body):
+    return f"Airport Express Drive Rechnung #{order_id}" if order_id else "Airport Express Drive Transfer"
+
+
+@_reg("MuseScore")
+def _synth_musescore(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(MuseScore[^\n]{0,60})", subject + "\n" + body[:500], re.IGNORECASE)
+    return clean(m.group(1)) if m else "MuseScore Abonnement"
+
+
+@_reg("NHMLAC")
+def _synth_nhmlac(vendor, subject, order_id, order_date, body):
+    return "Admission Natural History Museum (NHM LA)"
+
+
+@_reg("Fever")
+def _synth_fever(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(?:Ticket|Eintrittskarte|event)[:\s]+([^\n]{5,80})", body[:500], re.IGNORECASE)
+    return f"Fever Tickets: {m.group(1).strip()}" if m else "Fever Tickets"
+
+
+@_reg("California State Parks")
+def _synth_caparks(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(Hearst Castle[^\n]{0,60})", subject + "\n" + body[:500], re.IGNORECASE)
+    return clean(m.group(1)) if m else "California State Parks Ticket"
+
+
+@_reg("heizungsdiscount24")
+def _synth_hzd(vendor, subject, order_id, order_date, body):
+    return "heizungsdiscount24 Bestellung"
+
+
+@_reg("Hanf.com")
+def _synth_hanfcom(vendor, subject, order_id, order_date, body):
+    return "Hanf.com Bestellung"
+
+
+@_reg("IEEE")
+def _synth_ieee(vendor, subject, order_id, order_date, body):
+    m = re.search(r"(IEEE[^\n]{0,80})", subject, re.IGNORECASE)
+    return clean(m.group(1)) if m else "IEEE Rechnung"
+
+
+def synthesize_items_for_vendor(vendor, subject, order_id, order_date, body_text):
+    fn = _VENDOR_SYNTHESIZERS.get(vendor)
+    if fn:
+        result = fn(vendor, subject, order_id, order_date, body_text)
+        if result:
+            return result
+    return None
 
 
 # ---------------------------------------------------------------------------
-# Main parsing logic
+# Mbox fetching
 # ---------------------------------------------------------------------------
 
-def parse_message(msg, use_claude=False, npx_path='npx'):
-    """Parse an email message and return a dict of extracted fields (or None)."""
+def fetch_emails_mbox(mbox_path, year=None):
+    """Yield raw email bytes from a local mbox file, optionally filtered by year."""
+    # Support both a bare mbox file and a .mbox directory containing 'mbox'
+    if os.path.isdir(mbox_path):
+        candidate = os.path.join(mbox_path, "mbox")
+        if os.path.isfile(candidate):
+            mbox_path = candidate
+        else:
+            print(f"ERROR: No 'mbox' file found in directory: {mbox_path}", file=sys.stderr)
+            sys.exit(1)
+
+    try:
+        mbox = mailbox.mbox(mbox_path, create=False)
+    except Exception as exc:
+        print(f"ERROR: could not open mbox '{mbox_path}': {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    total = len(mbox)
+    print(f"  Opened mbox: {mbox_path} ({total} messages)", flush=True)
+
+    emitted = 0
+    for i, msg in enumerate(mbox, 1):
+        if i % 100 == 0:
+            print(f"  … read {i}/{total}", flush=True)
+
+        if year:
+            date_str = msg.get("Date", "")
+            try:
+                dt = parsedate_to_datetime(date_str)
+                if dt.year != year:
+                    continue
+            except Exception:
+                # Unparseable date: include the email
+                pass
+
+        yield msg.as_bytes()
+        emitted += 1
+
+    print(f"  → {emitted} messages {'in ' + str(year) if year else 'total'}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Parsing with LLM (same pipeline as gmail_orders_scan.py's parse_mcp_message)
+# ---------------------------------------------------------------------------
+
+def _blocked_company_numbers(text):
+    blocked = set()
+    for m in _COMPANY_REG_BLOCKLIST.finditer(text):
+        blocked.add(m.group(1))
+    return blocked
+
+
+def parse_mbox_message(raw_bytes):
+    """Parse a raw mbox email and return a CSV record dict (or None if filtered out).
+
+    Three-stage filter + LLM pipeline:
+      Stage 1 — subject keyword filter
+      Stage 2 — currency / attachment check
+      LLM     — called when regex cannot find a total
+      Stage 3 — require a total (relaxed when body references an attachment)
+    """
+    try:
+        msg = email.message_from_bytes(raw_bytes)
+    except Exception:
+        return None
+
     subject = decode_header(msg.get("Subject", ""))
     from_addr = decode_header(msg.get("From", ""))
     date_str = msg.get("Date", "")
+
+    # --- Stage 1: subject keyword filter ---
+    if not _SUBJECT_FILTER_RE.search(subject):
+        return None
 
     try:
         dt = parsedate_to_datetime(date_str)
         order_date = dt.strftime("%Y-%m-%d")
     except Exception:
-        order_date = date_str[:10]
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", date_str)
+        order_date = m.group(1) if m else date_str[:10]
 
     body = get_text_body(msg)
     pdf_texts = get_pdf_texts(msg)
     combined = subject + "\n" + body + "\n" + "\n".join(pdf_texts)
 
-    # Filter out emails that don't look like orders
-    if not is_order_email(subject, from_addr, body[:500]):
+    # --- Stage 2: currency check ---
+    has_attachment_ref = bool(_ATTACHMENT_RE.search(combined))
+    if not _CURRENCY_RE.search(combined) and not has_attachment_ref:
         return None
 
-    order_id = extract_order_id(combined)
-    total = extract_total(combined)
     vendor = detect_vendor(from_addr, subject, body[:300])
+    blocked_nums = _blocked_company_numbers(combined)
+
+    order_id = ""
+    for pat in ORDER_ID_PATTERNS:
+        m = pat.search(combined)
+        if m:
+            candidate = m.group(1).strip()
+            if _valid_order_id(candidate) and candidate not in blocked_nums:
+                order_id = candidate
+                break
+
+    total = extract_total(combined)
     status = detect_status(combined)
-    items = extract_items(subject, body, pdf_texts)
+
+    # --- Stage 3: require a total (relax for attachment-only emails) ---
+    if not total and not has_attachment_ref:
+        return None
+
+    # Only call LLM for items on positively filtered mails (those that passed stage 3)
+    llm = _llm_extract(subject, body, from_addr, order_date) if _LLM_ENABLED else None
+
+    if llm:
+        raw_items = llm.get("items", "")
+        if isinstance(raw_items, list):
+            raw_items = ", ".join(str(x) for x in raw_items)
+        items = raw_items.strip()
+        if not order_id:
+            candidate = llm.get("order_id", "").strip()
+            if candidate and candidate not in blocked_nums and _valid_order_id(candidate):
+                order_id = candidate
+        llm_total = llm.get("total", "").strip()
+        if not total and llm_total and llm_total not in ("N/A", "n/a", "-"):
+            total = llm_total
+        if vendor in ("Unknown", "") and llm.get("vendor"):
+            vendor = llm["vendor"]
+        llm_status = llm.get("status", "").strip()
+        if llm_status:
+            status = llm_status
+    else:
+        items = synthesize_items_for_vendor(vendor, subject, order_id, order_date, body)
+        if not items:
+            items = extract_items(subject, body, pdf_texts)
+
+    if not items:
+        items = re.sub(
+            r"(?:re:|fwd:|aw:|wg:|ihre?|your|bestellung|order|invoice|rechnung"
+            r"|confirmation|bestätigung|shipment|versand|zahlung|payment)[:\s#0-9-]*",
+            "", subject, flags=re.IGNORECASE,
+        ).strip()
 
     return {
-        "Order ID": order_id or "",
+        "Order ID": order_id or "(no-id)",
         "Order Date": order_date,
         "Items": to_ascii(clean(items))[:300],
         "Total (EUR)": total,
@@ -695,79 +975,27 @@ def parse_message(msg, use_claude=False, npx_path='npx'):
     }
 
 
+# ---------------------------------------------------------------------------
+# Deduplication
+# ---------------------------------------------------------------------------
+
 def deduplicate(records):
-    """Keep the most informative record per order ID; fall back to date+vendor."""
+    STATUS_PRIORITY = {
+        "Cancelled": 10, "Returned": 10, "Refunded": 10,
+        "Delivered": 7, "Out for delivery": 5,
+        "Shipped": 3, "Ordered": 1, "Unknown": 0,
+    }
     best = {}
     for r in records:
         key = r["Order ID"]
-        if not key:
+        if key == "(no-id)":
             key = f"noid:{r['Order Date']}:{r['Vendor']}:{r['_subject'][:40]}"
             r = dict(r)
             r["Order ID"] = ""
-
         priority = STATUS_PRIORITY.get(r["Status"], 0)
         if key not in best or priority > STATUS_PRIORITY.get(best[key]["Status"], 0):
             best[key] = r
-
     return sorted(best.values(), key=lambda x: x.get("Order Date", ""))
-
-
-def scan_mbox(mbox_path, year=None, use_claude=False, npx_path="npx"):
-    """Scan an mbox file for order/invoice emails. Returns list of records."""
-    print(f"Opening mbox: {mbox_path}", flush=True)
-    
-    if use_claude:
-        if _MCP:
-            print("Using Claude via MCP for enhanced parsing", flush=True)
-        else:
-            print("Warning: MCP not available, falling back to regex parsing", flush=True)
-            use_claude = False
-    
-    try:
-        mbox = mailbox.mbox(mbox_path)
-    except Exception as e:
-        print(f"Error opening mbox: {e}", file=sys.stderr)
-        return []
-
-    records = []
-    total_messages = len(mbox)
-    print(f"Scanning {total_messages} messages for orders/invoices…", flush=True)
-    
-    debug_count = 0
-    filtered_count = 0
-
-    for i, msg in enumerate(mbox, 1):
-        if i % 500 == 0:
-            print(f"  … processed {i}/{total_messages}, found {len(records)} orders, filtered {filtered_count}", flush=True)
-
-        # Year filtering if specified
-        if year:
-            try:
-                date_str = msg.get("Date", "")
-                dt = parsedate_to_datetime(date_str)
-                if dt and dt.year != year:
-                    continue
-            except Exception:
-                pass
-
-        try:
-            rec = parse_message(msg, use_claude=use_claude, npx_path=npx_path)
-            if rec:
-                records.append(rec)
-            else:
-                filtered_count += 1
-                # Debug first few filtered messages
-                if debug_count < 5:
-                    subject = decode_header(msg.get("Subject", ""))
-                    from_addr = decode_header(msg.get("From", ""))
-                    print(f"  Debug: Filtered '{subject[:40]}' from '{from_addr[:30]}'")
-                    debug_count += 1
-        except Exception as e:
-            # Skip individual message errors
-            continue
-
-    print(f"Found {len(records)} order/invoice emails (filtered {filtered_count}).", flush=True)
-    return records
 
 
 # ---------------------------------------------------------------------------
@@ -775,63 +1003,94 @@ def scan_mbox(mbox_path, year=None, use_claude=False, npx_path="npx"):
 # ---------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="Scan mbox archive for order/invoice emails and export to CSV.")
-    parser.add_argument("--mbox", required=True, help="Path to mbox file or directory")
-    parser.add_argument("--year", type=int, help="Year to filter (optional)")
-    parser.add_argument("--output", default="", help="Output CSV file (default: orders-mbox-YEAR.csv or orders-mbox.csv)")
-    parser.add_argument(
-        "--claude", 
-        action="store_true", 
-        help="Use Claude via MCP for enhanced parsing (requires mcp package and Claude MCP server)"
+    parser = argparse.ArgumentParser(
+        description="Scan a local mbox file for order/invoice emails and export to CSV."
     )
     parser.add_argument(
-        "--npx", 
-        default="npx", 
-        help="Path to npx binary for Claude MCP server (default: npx)"
+        "--mbox", required=True, metavar="FILE",
+        help="Path to the local mbox file or .mbox directory",
+    )
+    parser.add_argument(
+        "--year", type=int, default=None,
+        help="Filter to a specific year (default: all years)",
+    )
+    parser.add_argument(
+        "--output", default="",
+        help="Output CSV file (default: orders-mbox-YEAR.csv or orders-mbox.csv)",
+    )
+    parser.add_argument(
+        "--llm-model", default="gemma3:4b", metavar="MODEL",
+        help="Ollama model for extraction (default: gemma3:4b)",
+    )
+    parser.add_argument(
+        "--grok-api-key", default="", metavar="KEY",
+        help="x.ai Grok API key (overrides Ollama). Can also set XAI_API_KEY env var.",
+    )
+    parser.add_argument(
+        "--grok-model", default="grok-3-mini", metavar="MODEL",
+        help="Grok model name (default: grok-3-mini)",
+    )
+    parser.add_argument(
+        "--no-llm", action="store_true",
+        help="Disable LLM; use pattern matching only",
+    )
+    parser.add_argument(
+        "--concurrency", type=int, default=4, metavar="N",
+        help="Parallel LLM calls (default: 4)",
     )
     args = parser.parse_args()
 
-    # Handle mbox path - could be file or directory containing "mbox"
-    mbox_path = args.mbox
-    if os.path.isdir(mbox_path):
-        mbox_file = os.path.join(mbox_path, "mbox")
-        if os.path.isfile(mbox_file):
-            mbox_path = mbox_file
+    global _LLM_ENABLED, _LLM_MODEL, _GROK_API_KEY, _GROK_MODEL
+    _LLM_ENABLED = not args.no_llm
+    _LLM_MODEL = args.llm_model
+    if args.grok_api_key:
+        _GROK_API_KEY = args.grok_api_key
+    _GROK_MODEL = args.grok_model
+
+    if _LLM_ENABLED:
+        if _GROK_API_KEY:
+            print(f"LLM extraction enabled (Grok model: {_GROK_MODEL})", flush=True)
+        elif _OLLAMA_AVAILABLE:
+            print(f"LLM extraction enabled (model: {_LLM_MODEL})", flush=True)
         else:
-            print(f"ERROR: No 'mbox' file found in directory {args.mbox}", file=sys.stderr)
-            sys.exit(1)
-    elif not os.path.isfile(mbox_path):
-        print(f"ERROR: mbox file not found: {mbox_path}", file=sys.stderr)
-        sys.exit(1)
+            print(
+                "Warning: no LLM available (Grok key not set, ollama not installed); "
+                "falling back to pattern matching.",
+                file=sys.stderr,
+            )
+            _LLM_ENABLED = False
 
-    # Generate output filename
-    if args.output:
-        output = args.output
-    elif args.year:
-        output = f"orders-mbox-{args.year}.csv"
-    else:
-        output = "orders-mbox.csv"
+    output = args.output or (f"orders-mbox-{args.year}.csv" if args.year else "orders-mbox.csv")
 
-    # Scan mbox
-    records = scan_mbox(mbox_path, args.year, use_claude=args.claude, npx_path=args.npx)
-    
-    if not records:
-        print("No order/invoice emails found.")
-        return
+    print("Scanning mbox …", flush=True)
+    raw_emails = list(fetch_emails_mbox(args.mbox, args.year))
+    total_emails = len(raw_emails)
+    concurrency = args.concurrency if _LLM_ENABLED else 1
+    print(f"\nFetched {total_emails} candidate emails. Parsing (concurrency={concurrency}) …", flush=True)
 
-    # Deduplicate
+    done_count = 0
+    records_unsorted = []
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        future_to_idx = {pool.submit(parse_mbox_message, raw): i for i, raw in enumerate(raw_emails)}
+        for fut in as_completed(future_to_idx):
+            done_count += 1
+            print(f"  Parsing {done_count}/{total_emails} …", end="\r", flush=True)
+            rec = fut.result()
+            if rec:
+                records_unsorted.append((future_to_idx[fut], rec))
+
+    records = [r for _, r in sorted(records_unsorted)]
+    print(f"  Parsed {total_emails}/{total_emails} — done.   ", flush=True)
+
     records = deduplicate(records)
     print(f"After deduplication: {len(records)} unique records.", flush=True)
 
-    # Write CSV
     with open(output, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES, delimiter=";", extrasaction="ignore")
         writer.writeheader()
         writer.writerows(records)
 
     print(f"\nDone. Written to: {output}")
-    
-    # Print preview
     print(f"\n{'Order ID':<25} {'Date':<12} {'Vendor':<20} {'Total':<15} Status")
     print("-" * 90)
     for r in records[:30]:
